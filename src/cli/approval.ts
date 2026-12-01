@@ -2,6 +2,18 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { ApprovalChannel, ApprovalRequest } from "../types/approval";
 
+/** 无人值守场景(如 benchmark)的审批通道:不询问,按固定策略直接答复 */
+export class AutoApprovalChannel implements ApprovalChannel {
+  constructor(private readonly approve: boolean) {}
+
+  async ask(request: ApprovalRequest): Promise<boolean> {
+    console.log(
+      `\n⚠️  [${request.toolName}] 检测到危险操作: ${request.reason}\n    ${request.detail}\n无人值守模式，已自动${this.approve ? "放行" : "拒绝"}`,
+    );
+    return this.approve;
+  }
+}
+
 /** 在终端里向用户确认;除明确输入 y/yes 外一律视为拒绝 */
 export class CliApprovalChannel implements ApprovalChannel {
   /** 工具并发执行时可能同时请求审批,多个 readline 同时读 stdin 会互相抢输入,必须排队逐个询问 */

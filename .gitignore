@@ -7,3 +7,4 @@ dist/
 .cursor/
 workspace/
 *.txt
+examples/

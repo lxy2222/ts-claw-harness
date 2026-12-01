@@ -90,7 +90,11 @@ async function main(): Promise<void> {
 
     const prompt = !isDefaultDemo
       ? options.prompt
-      : `请使用 bash 工具执行 git status ，帮我列举当前仓库里所有未提交（已修改或未跟踪）的文件，并简要汇总汇报。`;
+      : // 触发一个跨工具类型的并发任务
+        `为了加快执行速度，请你在一轮回复中，【同时并行】完成以下两件事：
+1. 使用 bash 工具执行 'sleep 2 && echo "系统环境检查完毕"'
+2. 使用 write_file 工具，在当前目录下创建一个 'trace_test.md'，内容写上 "测试并发的写入"。
+请确保你是分别调用两个不同的工具，不要试图把它们合并成一个命令！`;
 
     const session = globalSessionMgr.getOrCreate(options.sessionId, workDir);
     // 将当前会话绑定到 Tracker，使每次推理的 Token、费用与耗时同步写入 Session 统计字段

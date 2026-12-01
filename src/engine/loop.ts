@@ -5,7 +5,7 @@ import { Compactor } from "../context/compactor";
 import { PromptComposer } from "../context/composer";
 import { RecoveryManager } from "../context/recovery";
 import { Reminder } from "../context/reminder";
-import type { LLMProvider } from "../provider";
+import { endSpan, exportToJsonFile, type LLMProvider, startSpan } from "../provider";
 import type { ToolRegistry } from "../tools/registry";
 import type { Context } from "../types/context";
 import type { Message, ToolCall, ToolDefinition, ToolResult } from "../types/message";
@@ -108,136 +108,243 @@ export class AgentEngine {
         `[Engine] 唤醒会话 [${session.id}]，锁定工作区: ${session.workDir} (PlanMode=${this.planMode}, Thinking=${this.enableThinking})`,
       );
 
-      // 根据当前 Session 绑定的物理工作区和 planMode 开关动态创建 PromptComposer
-      const composer = new PromptComposer(session.workDir, this.planMode);
-
-      // 每次 run 启动时重置死循环检测计数器
-      this.reminder.reset();
-
-      // 防止模型在 TODO.md 尚未全部打勾时中途偷懒退出的最大督促次数
-      let todoRemindCount = 0;
-      const maxTodoReminders = 3;
-
-      for (let turn = 0; turn < maxTurns; turn++) {
-        assertActive(ctx);
-        const availableTools = this.registry.getAvailableTools();
-
-        // System Prompt 永远置顶，且每轮重新 build() 以同步磁盘上最新的 TODO.md 状态
-        const systemMessage = composer.build();
-
-        // Phase 1: 慢思考阶段 (Thinking) - 剥夺工具，强制规划
-        if (this.enableThinking) {
-          const workingMemory = session.getWorkingMemory(this.workingMemoryLimit);
-          const planningInstruction: Message = {
-            role: "user",
-            content: buildPlanningInstruction(availableTools, this.planMode),
-          };
-          const thinkContext = this.compactor.compact([
-            systemMessage,
-            ...workingMemory,
-            planningInstruction,
-          ]);
-          let thinkResp: Message;
-          try {
-            thinkResp = await this.provider.generate(ctx, thinkContext, []);
-          } catch (error) {
-            assertActive(ctx);
-            throw new Error("规划阶段生成失败", { cause: error });
-          }
-          assertActive(ctx);
-
-          if (thinkResp.content || thinkResp.reasoningContent) {
-            console.log(`\n🧠 [思考规划]:\n${thinkResp.content}\n`);
-            session.append({
-              role: "assistant",
-              content: thinkResp.content,
-              ...(thinkResp.reasoningContent
-                ? { reasoningContent: thinkResp.reasoningContent }
-                : {}),
-            });
-          }
-        }
-
-        // Phase 2: 行动阶段 (Action) - 从 Session 提取短期工作记忆 (Working Memory)
-        const actionWorkingMemory = session.getWorkingMemory(this.workingMemoryLimit);
-
-        // 在发起大模型推理前，调用 Compactor 对上下文进行压缩（远期 Full Masking + 近期 Head-Tail Truncation）
-        const actionContext = this.compactor.compact([systemMessage, ...actionWorkingMemory]);
-
-        let actionResp: Message;
-        try {
-          actionResp = await this.provider.generate(
-            ctx,
-            actionContext,
-            availableTools,
-            options.onTextDelta ? { onTextDelta: options.onTextDelta } : undefined,
-          );
-        } catch (error) {
-          assertActive(ctx);
-          throw new Error("行动阶段生成失败", { cause: error });
-        }
-        assertActive(ctx);
-
-        const ids = actionResp.toolCalls?.map((call) => call.id) ?? [];
-        if (ids.some((id) => !id) || new Set(ids).size !== ids.length) {
-          throw new Error("模型返回的工具调用标识为空或重复，已停止执行");
-        }
-
-        session.append(actionResp);
-
-        if (!options.onTextDelta) {
-          console.log(`\n🤖 Agent 回复:\n\n${actionResp.content || ""}`);
-        } else if (actionResp.content) {
-          process.stdout.write("\n");
-        }
-
-        const toolCalls = actionResp.toolCalls;
-        if (!toolCalls || toolCalls.length === 0) {
-          // 【Plan Mode 防半途而废守卫】：如果开启了 planMode，且工作区 TODO.md 中仍有未勾选的 `- [ ]`，
-          // 自动督促模型继续完成或更新 TODO.md，而不是直接退出循环烂尾！
-          if (
-            this.planMode &&
-            todoRemindCount < maxTodoReminders &&
-            this.hasUnfinishedTodos(session.workDir)
-          ) {
-            todoRemindCount++;
-            console.log(
-              `\n[Engine][PlanMode 守卫] ⚠️ 检测到 TODO.md 仍有未完成项 (- [ ])，触发第 ${todoRemindCount}/${maxTodoReminders} 次自动督促...`,
-            );
-            session.append({
-              // 内部守卫指令不构成新的用户任务，避免工作记忆从提醒处切断原始要求。
-              role: "system",
-              content:
-                "[系统守卫提醒] 检测到工作区 TODO.md 中仍然存在未完成的 `- [ ]` 任务项。请继续调用工具完成剩余步骤，并在每完成一步后使用 edit_file 将对应的 `- [ ]` 更新为 `- [x]`，直到全部完成！",
-            });
-            continue;
-          }
-          if (this.planMode && this.hasUnfinishedTodos(session.workDir)) {
-            throw new Error("任务清单仍有未完成项，已达到提醒上限，请检查阻塞原因后继续");
-          }
-          return;
-        }
-
-        const outcomes = await Promise.all(
-          toolCalls.map((toolCall) => this.executeAndObserve(ctx, toolCall)),
-        );
-
-        // 1. 先将所有带 toolCallId 的工具观察结果追加进 Session（满足大模型 API 要求每个 toolCall 必须紧跟 toolResult 的协议约束）
-        session.append(...outcomes.map((o) => o.observation));
-
-        // 2. 运行 Reminder 死循环检测：若连续失败达到阈值，在所有 toolResult 之后追加一条高权重的 Role.User 元认知警告消息
-        for (let i = 0; i < toolCalls.length; i++) {
-          const call = toolCalls[i]!;
-          const outcome = outcomes[i]!;
-          const warningMsg = this.reminder.analyzeAndRemind(call, outcome.rawResult);
-          if (warningMsg) {
-            session.append(warningMsg);
-          }
-        }
-
-        assertActive(ctx);
+      // 1. 创建 Root Span：记录整个 Session 本次运行的完整树形调用链
+      const { span: rootSpan, ctx: rootCtx } = startSpan(ctx, "AgentSessionRun");
+      rootSpan.addAttribute("session.id", session.id);
+      rootSpan.addAttribute("session.workDir", session.workDir);
+      rootSpan.addAttribute("engine.planMode", this.planMode);
+      rootSpan.addAttribute("engine.enableThinking", this.enableThinking);
+      rootSpan.addAttribute("engine.maxTurns", maxTurns);
+      if (userPrompt !== undefined) {
+        rootSpan.addAttribute("user.prompt", userPrompt);
       }
-      throw new Error(`任务已达到最大执行轮数（${maxTurns}），请检查执行记录后继续`);
+
+      try {
+        // 根据当前 Session 绑定的物理工作区和 planMode 开关动态创建 PromptComposer
+        const composer = new PromptComposer(session.workDir, this.planMode);
+
+        // 每次 run 启动时重置死循环检测计数器
+        this.reminder.reset();
+
+        // 防止模型在 TODO.md 尚未全部打勾时中途偷懒退出的最大督促次数
+        let todoRemindCount = 0;
+        const maxTodoReminders = 3;
+
+        for (let turn = 0; turn < maxTurns; turn++) {
+          assertActive(rootCtx);
+
+          // 2. 创建每一轮 Turn 的子节点 Span，自动挂载在 rootSpan.children 下
+          const { span: turnSpan, ctx: turnCtx } = startSpan(rootCtx, `Turn_${turn + 1}`);
+          turnSpan.addAttribute("turn.index", turn + 1);
+
+          try {
+            const availableTools = this.registry.getAvailableTools();
+
+            // System Prompt 永远置顶，且每轮重新 build() 以同步磁盘上最新的 TODO.md 状态
+            const systemMessage = composer.build();
+
+            // Phase 1: 慢思考阶段 (Thinking) - 剥夺工具，强制规划
+            if (this.enableThinking) {
+              const workingMemory = session.getWorkingMemory(this.workingMemoryLimit);
+              const planningInstruction: Message = {
+                role: "user",
+                content: buildPlanningInstruction(availableTools, this.planMode),
+              };
+              const thinkContext = this.compactor.compact([
+                systemMessage,
+                ...workingMemory,
+                planningInstruction,
+              ]);
+
+              // 3. 创建 Thinking 叶子节点 Span，自动挂载在 turnSpan.children 下
+              const { span: thinkSpan, ctx: thinkSpanCtx } = startSpan(
+                turnCtx,
+                "LLM:Thinking",
+              );
+              thinkSpan.addAttribute("llm.phase", "thinking");
+              thinkSpan.addAttribute("llm.contextMessageCount", thinkContext.length);
+
+              let thinkResp: Message;
+              try {
+                thinkResp = await this.provider.generate(thinkSpanCtx, thinkContext, []);
+                if (thinkResp.usage) {
+                  thinkSpan.addAttribute("llm.promptTokens", thinkResp.usage.promptTokens);
+                  thinkSpan.addAttribute("llm.completionTokens", thinkResp.usage.completionTokens);
+                  thinkSpan.addAttribute("llm.totalTokens", thinkResp.usage.totalTokens);
+                }
+                endSpan(thinkSpan);
+              } catch (error) {
+                thinkSpan.addAttribute("llm.isError", true);
+                thinkSpan.addAttribute(
+                  "llm.error",
+                  error instanceof Error ? error.message : String(error),
+                );
+                endSpan(thinkSpan);
+                assertActive(turnCtx);
+                throw new Error("规划阶段生成失败", { cause: error });
+              }
+              assertActive(turnCtx);
+
+              if (thinkResp.content || thinkResp.reasoningContent) {
+                console.log(`\n🧠 [思考规划]:\n${thinkResp.content}\n`);
+                session.append({
+                  role: "assistant",
+                  content: thinkResp.content,
+                  ...(thinkResp.reasoningContent
+                    ? { reasoningContent: thinkResp.reasoningContent }
+                    : {}),
+                });
+              }
+            }
+
+            // Phase 2: 行动阶段 (Action) - 从 Session 提取短期工作记忆 (Working Memory)
+            const actionWorkingMemory = session.getWorkingMemory(this.workingMemoryLimit);
+
+            // 在发起大模型推理前，调用 Compactor 对上下文进行压缩（远期 Full Masking + 近期 Head-Tail Truncation）
+            const actionContext = this.compactor.compact([systemMessage, ...actionWorkingMemory]);
+
+            // 4. 创建 Action 叶子节点 Span，自动挂载在 turnSpan.children 下
+            const { span: actionSpan, ctx: actionSpanCtx } = startSpan(turnCtx, "LLM:Action");
+            actionSpan.addAttribute("llm.phase", "action");
+            actionSpan.addAttribute("llm.contextMessageCount", actionContext.length);
+            actionSpan.addAttribute("llm.availableToolsCount", availableTools.length);
+
+            let actionResp: Message;
+            try {
+              actionResp = await this.provider.generate(
+                actionSpanCtx,
+                actionContext,
+                availableTools,
+                options.onTextDelta ? { onTextDelta: options.onTextDelta } : undefined,
+              );
+              if (actionResp.usage) {
+                actionSpan.addAttribute("llm.promptTokens", actionResp.usage.promptTokens);
+                actionSpan.addAttribute("llm.completionTokens", actionResp.usage.completionTokens);
+                actionSpan.addAttribute("llm.totalTokens", actionResp.usage.totalTokens);
+              }
+              actionSpan.addAttribute(
+                "llm.toolCallCount",
+                actionResp.toolCalls?.length ?? 0,
+              );
+              if (actionResp.toolCalls && actionResp.toolCalls.length > 0) {
+                actionSpan.addAttribute(
+                  "llm.requestedTools",
+                  actionResp.toolCalls.map((tc) => tc.name),
+                );
+              }
+              endSpan(actionSpan);
+            } catch (error) {
+              actionSpan.addAttribute("llm.isError", true);
+              actionSpan.addAttribute(
+                "llm.error",
+                error instanceof Error ? error.message : String(error),
+              );
+              endSpan(actionSpan);
+              assertActive(turnCtx);
+              throw new Error("行动阶段生成失败", { cause: error });
+            }
+            assertActive(turnCtx);
+
+            const ids = actionResp.toolCalls?.map((call) => call.id) ?? [];
+            if (ids.some((id) => !id) || new Set(ids).size !== ids.length) {
+              throw new Error("模型返回的工具调用标识为空或重复，已停止执行");
+            }
+
+            session.append(actionResp);
+
+            if (!options.onTextDelta) {
+              console.log(`\n🤖 Agent 回复:\n\n${actionResp.content || ""}`);
+            } else if (actionResp.content) {
+              process.stdout.write("\n");
+            }
+
+            const toolCalls = actionResp.toolCalls;
+            if (!toolCalls || toolCalls.length === 0) {
+              // 【Plan Mode 防半途而废守卫】：如果开启了 planMode，且工作区 TODO.md 中仍有未勾选的 `- [ ]`，
+              // 自动督促模型继续完成或更新 TODO.md，而不是直接退出循环烂尾！
+              if (
+                this.planMode &&
+                todoRemindCount < maxTodoReminders &&
+                this.hasUnfinishedTodos(session.workDir)
+              ) {
+                todoRemindCount++;
+                turnSpan.addAttribute("turn.planModeReminderTriggered", todoRemindCount);
+                console.log(
+                  `\n[Engine][PlanMode 守卫] ⚠️ 检测到 TODO.md 仍有未完成项 (- [ ])，触发第 ${todoRemindCount}/${maxTodoReminders} 次自动督促...`,
+                );
+                session.append({
+                  // 内部守卫指令不构成新的用户任务，避免工作记忆从提醒处切断原始要求。
+                  role: "system",
+                  content:
+                    "[系统守卫提醒] 检测到工作区 TODO.md 中仍然存在未完成的 `- [ ]` 任务项。请继续调用工具完成剩余步骤，并在每完成一步后使用 edit_file 将对应的 `- [ ]` 更新为 `- [x]`，直到全部完成！",
+                });
+                continue;
+              }
+              if (this.planMode && this.hasUnfinishedTodos(session.workDir)) {
+                throw new Error("任务清单仍有未完成项，已达到提醒上限，请检查阻塞原因后继续");
+              }
+              turnSpan.addAttribute("turn.completedTask", true);
+              rootSpan.addAttribute("run.totalTurnsExecuted", turn + 1);
+              rootSpan.addAttribute("run.status", "completed");
+              return;
+            }
+
+            turnSpan.addAttribute(
+              "turn.toolsInvoked",
+              toolCalls.map((tc) => tc.name),
+            );
+
+            // 5. 将 turnCtx 传入 executeAndObserve -> registry.executeTool，使每个工具调用 Span 自动挂载在当前 Turn 下
+            const outcomes = await Promise.all(
+              toolCalls.map((toolCall) => this.executeAndObserve(turnCtx, toolCall)),
+            );
+
+            // 1. 先将所有带 toolCallId 的工具观察结果追加进 Session（满足大模型 API 要求每个 toolCall 必须紧跟 toolResult 的协议约束）
+            session.append(...outcomes.map((o) => o.observation));
+
+            // 2. 运行 Reminder 死循环检测：若连续失败达到阈值，在所有 toolResult 之后追加一条高权重的 Role.User 元认知警告消息
+            for (let i = 0; i < toolCalls.length; i++) {
+              const call = toolCalls[i]!;
+              const outcome = outcomes[i]!;
+              const warningMsg = this.reminder.analyzeAndRemind(call, outcome.rawResult);
+              if (warningMsg) {
+                turnSpan.addAttribute("turn.doomLoopWarningTriggered", call.name);
+                session.append(warningMsg);
+              }
+            }
+
+            assertActive(turnCtx);
+          } finally {
+            endSpan(turnSpan);
+          }
+        }
+        rootSpan.addAttribute("run.status", "max_turns_exceeded");
+        throw new Error(`任务已达到最大执行轮数（${maxTurns}），请检查执行记录后继续`);
+      } catch (error) {
+        rootSpan.addAttribute("run.isError", true);
+        rootSpan.addAttribute(
+          "run.error",
+          error instanceof Error ? error.message : String(error),
+        );
+        throw error;
+      } finally {
+        // 汇总当前 Session 的累计 Token 与成本指标到 Root Span
+        const metrics = session.getMetricsSummary();
+        rootSpan.addAttributes({
+          "session.totalPromptTokens": metrics.totalPromptTokens,
+          "session.totalCompletionTokens": metrics.totalCompletionTokens,
+          "session.totalTokens": metrics.totalTokens,
+          "session.totalCostUSD": Number(metrics.totalCost.toFixed(6)),
+        });
+        endSpan(rootSpan);
+        const traceFilePath = path.join(
+          session.workDir,
+          ".claw",
+          "traces",
+          `trace-${session.id}-${rootSpan.traceId}.json`,
+        );
+        exportToJsonFile(rootSpan, traceFilePath);
+      }
     });
   }
 
@@ -265,6 +372,13 @@ export class AgentEngine {
 
     console.log(`\n  🛸 [${subId}] 子智能体已唤醒! 专项指令: "${directive}" (可用工具: ${toolNames})`);
 
+    // 如果父级 Context 带有 Tool:subagent 的 Span，SubAgent 的每一轮也会自然挂载在 Tool:subagent 节点下！
+    const { span: subRootSpan, ctx: subRootCtx } = startSpan(ctx, subId, {
+      "subagent.directive": directive,
+      "subagent.maxTurns": maxSubTurns,
+      "subagent.availableTools": availableTools.map((t) => t.name),
+    });
+
     const subSystemPrompt: Message = {
       role: "system",
       content: [
@@ -282,49 +396,79 @@ export class AgentEngine {
       { role: "user", content: directive },
     ];
 
-    for (let turn = 1; turn <= maxSubTurns; turn++) {
-      assertActive(ctx);
-      console.log(`  🔄 [${subId} | Turn ${turn}/${maxSubTurns}] 正在推理行动...`);
+    try {
+      for (let turn = 1; turn <= maxSubTurns; turn++) {
+        assertActive(subRootCtx);
+        console.log(`  🔄 [${subId} | Turn ${turn}/${maxSubTurns}] 正在推理行动...`);
 
-      // Sub-Agent 要求极速响应：强制关闭慢思考，直接带着 subRegistry 的受限工具列表发起行动推理
-      let resp: Message;
-      try {
-        resp = await this.provider.generate(ctx, subHistory, availableTools);
-      } catch (error) {
-        assertActive(ctx);
-        throw new Error(`[${subId}] 推理失败`, { cause: error });
-      }
-      assertActive(ctx);
+        const { span: subTurnSpan, ctx: subTurnCtx } = startSpan(
+          subRootCtx,
+          `${subId}_Turn_${turn}`,
+          { "turn.index": turn },
+        );
 
-      subHistory.push(resp);
-
-      const toolCalls = resp.toolCalls;
-      // 退出条件：当 Sub-Agent 的 toolCalls 为空（0 个工具调用）时，说明它已经做好了总结汇报！
-      if (!toolCalls || toolCalls.length === 0) {
-        const report = resp.content || "（子智能体未返回文本结论）";
-        console.log(`  🎯 [${subId}] 探索完成，向主 Agent 提交总结汇报:\n     ${report.replace(/\n/g, "\n     ")}`);
-        return report;
-      }
-
-      // 并行执行 Sub-Agent 请求的受限工具
-      const observations = await Promise.all(
-        toolCalls.map(async (tc) => {
-          console.log(`  -> [${subId} 🛠️ 调用工具] ${tc.name} 参数: ${tc.arguments}`);
-          const res = await subRegistry.executeTool(ctx, tc);
-          if (res.isError) {
-            const enhanced = this.recovery.analyzeAndInject(tc.name, res.output);
-            console.log(`  -> [${subId} ❌ 失败] ${tc.name}: ${enhanced}`);
-            return { role: "user" as const, content: enhanced, toolCallId: tc.id };
+        try {
+          const { span: subActionSpan, ctx: subActionCtx } = startSpan(
+            subTurnCtx,
+            "LLM:SubAgentAction",
+          );
+          // Sub-Agent 要求极速响应：强制关闭慢思考，直接带着 subRegistry 的受限工具列表发起行动推理
+          let resp: Message;
+          try {
+            resp = await this.provider.generate(subActionCtx, subHistory, availableTools);
+            if (resp.usage) {
+              subActionSpan.addAttribute("llm.promptTokens", resp.usage.promptTokens);
+              subActionSpan.addAttribute("llm.completionTokens", resp.usage.completionTokens);
+              subActionSpan.addAttribute("llm.totalTokens", resp.usage.totalTokens);
+            }
+            subActionSpan.addAttribute("llm.toolCallCount", resp.toolCalls?.length ?? 0);
+            endSpan(subActionSpan);
+          } catch (error) {
+            subActionSpan.addAttribute("llm.isError", true);
+            endSpan(subActionSpan);
+            assertActive(subTurnCtx);
+            throw new Error(`[${subId}] 推理失败`, { cause: error });
           }
-          console.log(`  -> [${subId} ✅ 成功] ${tc.name}`);
-          return { role: "user" as const, content: res.output, toolCallId: tc.id };
-        }),
-      );
+          assertActive(subTurnCtx);
 
-      subHistory.push(...observations);
+          subHistory.push(resp);
+
+          const toolCalls = resp.toolCalls;
+          // 退出条件：当 Sub-Agent 的 toolCalls 为空（0 个工具调用）时，说明它已经做好了总结汇报！
+          if (!toolCalls || toolCalls.length === 0) {
+            const report = resp.content || "（子智能体未返回文本结论）";
+            console.log(
+              `  🎯 [${subId}] 探索完成，向主 Agent 提交总结汇报:\n     ${report.replace(/\n/g, "\n     ")}`,
+            );
+            subRootSpan.addAttribute("subagent.turnsUsed", turn);
+            return report;
+          }
+
+          // 并行执行 Sub-Agent 请求的受限工具
+          const observations = await Promise.all(
+            toolCalls.map(async (tc) => {
+              console.log(`  -> [${subId} 🛠️ 调用工具] ${tc.name} 参数: ${tc.arguments}`);
+              const res = await subRegistry.executeTool(subTurnCtx, tc);
+              if (res.isError) {
+                const enhanced = this.recovery.analyzeAndInject(tc.name, res.output);
+                console.log(`  -> [${subId} ❌ 失败] ${tc.name}: ${enhanced}`);
+                return { role: "user" as const, content: enhanced, toolCallId: tc.id };
+              }
+              console.log(`  -> [${subId} ✅ 成功] ${tc.name}`);
+              return { role: "user" as const, content: res.output, toolCallId: tc.id };
+            }),
+          );
+
+          subHistory.push(...observations);
+        } finally {
+          endSpan(subTurnSpan);
+        }
+      }
+
+      throw new Error(`[${subId}] 已达到子任务最大探索轮数（${maxSubTurns} 轮），未能完成最终汇报。`);
+    } finally {
+      endSpan(subRootSpan);
     }
-
-    throw new Error(`[${subId}] 已达到子任务最大探索轮数（${maxSubTurns} 轮），未能完成最终汇报。`);
   }
 
   /**

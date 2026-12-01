@@ -8,6 +8,7 @@
   },
   "scripts": {
     "dev": "tsx src/cli/main.ts",
+    "bench": "tsx src/cli/benchmark.ts",
     "build": "tsup",
     "start": "node dist/claw.js",
     "typecheck": "tsc -p tsconfig.json",

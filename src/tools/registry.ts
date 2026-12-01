@@ -1,3 +1,4 @@
+import { endSpan, startSpan } from "../provider/trace";
 import type { Context } from "../types/context";
 import type { ToolCall, ToolDefinition, ToolResult } from "../types/message";
 import type { ToolMiddleware } from "./middleware/approval";
@@ -52,12 +53,24 @@ export class RegistryImpl implements ToolRegistry {
   }
 
   async executeTool(ctx: Context, toolCall: ToolCall): Promise<ToolResult> {
-    const failure = (output: string): ToolResult => ({
-      toolCallId: toolCall.id,
-      output,
-      isError: true,
-    });
-    if (ctx.signal.aborted) {
+    // 开启工具执行的子节点 Span（若工具内部是 subagent，还会把 toolCtx 继续向下传递给子智能体）
+    const { span: toolSpan, ctx: toolCtx } = startSpan(ctx, `Tool:${toolCall.name}`);
+    toolSpan.addAttribute("tool.name", toolCall.name);
+    toolSpan.addAttribute("tool.callId", toolCall.id);
+    toolSpan.addAttribute("tool.arguments", toolCall.arguments);
+
+    const failure = (output: string): ToolResult => {
+      toolSpan.addAttribute("tool.isError", true);
+      toolSpan.addAttribute("tool.error", output);
+      endSpan(toolSpan);
+      return {
+        toolCallId: toolCall.id,
+        output,
+        isError: true,
+      };
+    };
+
+    if (toolCtx.signal.aborted) {
       return failure("工具执行已取消");
     }
     const tool = this.tools.get(toolCall.name);
@@ -67,6 +80,7 @@ export class RegistryImpl implements ToolRegistry {
     let args: unknown;
     try {
       args = JSON.parse(toolCall.arguments);
+      toolSpan.addAttribute("tool.parsedArgs", args);
     } catch {
       return failure(`工具 ${toolCall.name} 的参数不是有效的 JSON`);
     }
@@ -75,26 +89,30 @@ export class RegistryImpl implements ToolRegistry {
     // 如果任何一个 middleware 抛错（例如用户拒绝审批），立即中止执行并返回拦截错误结果。
     try {
       for (const mw of this.middlewares) {
-        if (ctx.signal.aborted) {
+        if (toolCtx.signal.aborted) {
           return failure("工具执行已取消");
         }
-        await mw.beforeExecute(ctx, toolCall, args);
+        await mw.beforeExecute(toolCtx, toolCall, args);
       }
     } catch (error) {
-      if (ctx.signal.aborted) return failure("工具执行已取消");
+      if (toolCtx.signal.aborted) return failure("工具执行已取消");
       const detail = error instanceof Error ? error.message : String(error);
+      toolSpan.addAttribute("tool.interceptedByMiddleware", true);
       return failure(`工具 ${toolCall.name} 被中间件拦截：${detail}`);
     }
 
     try {
-      const result = await tool.execute(ctx, args);
+      const result = await tool.execute(toolCtx, args);
+      toolSpan.addAttribute("tool.isError", false);
+      toolSpan.addAttribute("tool.outputLength", result.length);
+      endSpan(toolSpan);
       return {
         toolCallId: toolCall.id,
         output: result,
         isError: false,
       };
     } catch (error) {
-      if (ctx.signal.aborted) return failure("工具执行已取消");
+      if (toolCtx.signal.aborted) return failure("工具执行已取消");
       const detail = error instanceof Error ? error.message : String(error);
       return failure(`工具 ${toolCall.name} 执行失败：${detail}`);
     }

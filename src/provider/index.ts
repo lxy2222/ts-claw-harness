@@ -20,3 +20,10 @@ export interface LLMProvider {
 }
 
 export { CostTracker, DEFAULT_MODEL_PRICING, type ModelPricing } from "./tracker";
+export {
+  endSpan,
+  exportToJsonFile,
+  getSpanFromContext,
+  Span,
+  startSpan,
+} from "./trace";

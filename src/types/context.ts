@@ -2,4 +2,6 @@
 export interface Context {
   signal: AbortSignal;
   requestId?: string;
+  /** 链路追踪上下文：挂载当前活跃的父级 Span（供 startSpan 自动构建树形调用链） */
+  activeSpan?: unknown;
 }
